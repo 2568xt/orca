@@ -46,6 +46,8 @@ struct Agent {
     reply: &'static [u8],
     /// Set means the event is not this pane's to report: exit without owning stdin.
     exit_vars: &'static [&'static str],
+    /// Same veto when the env var holds exactly this value.
+    exit_values: &'static [(&'static str, &'static str)],
     /// Some when the caller may hold stdin open after writing one JSON value.
     stdin_limits: Option<&'static Limits>,
     /// The env var naming the event, posted as `hook_event_name`.
@@ -73,6 +75,8 @@ fn agent(name: &str) -> Option<Agent> {
             // Background sessions inherit pane env (#9236); Grok/Devin replay Claude hooks.
             // Exit before draining: callers may hold stdin open indefinitely (#24907).
             exit_vars: &["CLAUDE_JOB_DIR", "GROK_HOOK_EVENT", "DEVIN_PROJECT_DIR"],
+            // A VS Code extension session can inherit the launching Orca pane's hook credentials.
+            exit_values: &[("CLAUDE_CODE_ENTRYPOINT", "claude-vscode")],
             reply: CLAUDE_REPLY,
             stdin_limits: None,
             event_var: None,
@@ -89,6 +93,7 @@ fn agent(name: &str) -> Option<Agent> {
             source: "antigravity",
             reply: b"",
             exit_vars: &[],
+            exit_values: &[],
             stdin_limits: Some(&ANTIGRAVITY_STDIN_LIMITS),
             event_var: Some("ORCA_ANTIGRAVITY_EVENT"),
             exit_code: ANTIGRAVITY_HANDLED_EXIT_CODE,
@@ -129,8 +134,7 @@ fn run(agent: &Agent) {
     };
     let coordinate = |key: &str| endpoint_value(&endpoint, key).unwrap_or_else(|| var(key));
     let identity_var = |names| identity_value(names, agent.restores_scrubbed_identity, var);
-    let is_set = |name: &&str| !var(name).is_empty();
-    if agent.exit_vars.iter().any(is_set) {
+    if vetoes_reporting(agent, var) {
         return;
     }
     let payload = match agent.stdin_limits {
@@ -188,6 +192,11 @@ fn var(name: &str) -> String {
     env::var_os(name)
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+fn vetoes_reporting(agent: &Agent, lookup: impl Fn(&str) -> String) -> bool {
+    agent.exit_vars.iter().any(|name| !lookup(name).is_empty())
+        || agent.exit_values.iter().any(|(name, value)| lookup(name) == *value)
 }
 
 /// The canonical value, else (when restoring) its alias, as the script prologue does.
@@ -316,7 +325,7 @@ fn append_form_field(body: &mut Vec<u8>, name: &str, value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        admit_and_load_coordinates, agent, append_form_field, identity_value,
+        admit_and_load_coordinates, agent, append_form_field, identity_value, vetoes_reporting,
         ANTIGRAVITY_HANDLED_EXIT_CODE, CLAUDE_REPLY, PANE_KEY, REQUEST_BYTE_LIMIT,
     };
     use std::cell::Cell;
@@ -383,6 +392,21 @@ mod tests {
         assert!(claude_opened.get());
         let (pane_key, _, port, token) = admitted.expect("claude alias should admit");
         assert_eq!((pane_key.as_str(), port.as_str(), token.as_str()), ("pane-alias", "2222", "rotated"));
+    }
+
+    #[test]
+    fn claude_vscode_entrypoint_vetoes_only_claude_reporting() {
+        let entrypoint = |value: &'static str| {
+            move |name: &str| -> String {
+                if name == "CLAUDE_CODE_ENTRYPOINT" { value } else { "" }.into()
+            }
+        };
+        let claude = agent("claude").unwrap();
+        assert!(vetoes_reporting(&claude, entrypoint("claude-vscode")));
+        assert!(!vetoes_reporting(&claude, entrypoint("cli")));
+        assert!(!vetoes_reporting(&agent("antigravity").unwrap(), entrypoint("claude-vscode")));
+        let job = |name: &str| if name == "CLAUDE_JOB_DIR" { "job" } else { "" }.into();
+        assert!(vetoes_reporting(&claude, job));
     }
 
     #[test]
