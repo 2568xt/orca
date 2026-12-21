@@ -2,16 +2,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as ClaudeAccountFolder from '../../sign-in/claude-account-folder'
 import type { ClaudeProfileRouterSettings } from '../routing/claude-profile-router'
 import { ClaudeWslProfileRouter } from './claude-profile-wsl-router'
+import { wslClaudeProfile } from './claude-profile-wsl-paths'
 
-const { getWslHomeAsync, readClaudeFolderLoginAsync, lstat } = vi.hoisted(() => ({
+const { getWslHomeAsync, readClaudeFolderLoginAsync, lstat, readFile } = vi.hoisted(() => ({
   getWslHomeAsync: vi.fn(),
   readClaudeFolderLoginAsync: vi.fn(),
-  lstat: vi.fn()
+  lstat: vi.fn(),
+  readFile: vi.fn()
 }))
 
 vi.mock('node:fs/promises', () => ({
   lstat,
-  readFile: vi.fn()
+  readFile
 }))
 
 vi.mock('../../../wsl/discovery/distro-catalog', () => ({
@@ -134,5 +136,51 @@ describe('ClaudeWslProfileRouter readingAccount attribution', () => {
       runtime: 'wsl',
       wslDistro: 'Ubuntu'
     })
+  })
+
+  it('waits on pending legacy marker during prepareLaunch and skips wait when cleanupVersion is current', async () => {
+    readClaudeFolderLoginAsync.mockResolvedValue({
+      email: 'other@example.com',
+      accountUuid: 'uuid-other',
+      organizationUuid: 'org-2'
+    })
+    let finished = false
+    let gate = Promise.withResolvers<void>()
+    const runSetup = vi.fn(async () => {
+      await gate.promise
+      finished = true
+    })
+    const router = new ClaudeWslProfileRouter({
+      getSettings: () => ({
+        claudeManagedAccounts: [SAVED_ACCOUNT],
+        activeClaudeManagedAccountId: null,
+        activeClaudeManagedAccountIdsByRuntime: { host: null, wsl: { ubuntu: 'acct-1' } },
+        agentStatusHooksEnabled: false,
+        disabledTuiAgents: []
+      }),
+      dataRoot: '/tmp/orca-data',
+      runSetup
+    })
+    const { profile } = wslClaudeProfile('/home/alice', 'Ubuntu', 'acct-1')
+    readFile.mockImplementation(async (p: string) =>
+      p.endsWith('profile.json')
+        ? JSON.stringify({ version: 1, accountId: 'acct-1' })
+        : profile.home
+    )
+    const pendingLaunch = router.prepareLaunch('Ubuntu')
+    await vi.waitFor(() => expect(runSetup).toHaveBeenCalledTimes(1))
+    expect(finished).toBe(false)
+    gate.resolve()
+    await pendingLaunch
+    expect(finished).toBe(true)
+
+    finished = false
+    gate = Promise.withResolvers<void>()
+    readFile.mockImplementation(async (p: string) =>
+      p.endsWith('profile.json') ? JSON.stringify({ version: 1, cleanupVersion: 1 }) : profile.home
+    )
+    await router.prepareLaunch('Ubuntu')
+    expect(finished).toBe(false)
+    gate.resolve()
   })
 })

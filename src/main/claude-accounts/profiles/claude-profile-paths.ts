@@ -69,14 +69,23 @@ export function describeClaudeProfile(
   }
 }
 
+export const CLAUDE_PROFILE_CLEANUP_VERSION = 1
+export type PreparedClaudeProfile = {
+  firstSetup: boolean
+  cleanupVersion: number | null
+  markSetUp: (cleanupVersion?: number) => void
+}
+
 // Persist host-local identity in a stable key order for comparison.
 function ownershipRecord(
   version: unknown,
   accountId: unknown,
   runtime: unknown,
-  distro: unknown
+  distro: unknown,
+  cleanupVersion?: number
 ): string {
-  return JSON.stringify({ version, accountId, runtime, distro })
+  const base = { version, accountId, runtime, distro }
+  return JSON.stringify(cleanupVersion === undefined ? base : { ...base, cleanupVersion })
 }
 
 function comparableOwnershipRecord(
@@ -93,7 +102,26 @@ function comparableOwnershipRecord(
   )
 }
 
-function readOwnershipMarker(file: string): string | null {
+export function validateProfileMarkerObject(v: unknown, p: ClaudeProfileDescriptor) {
+  if (!isProfileObject(v)) {
+    throw new ClaudeProfileSurfaceError('unreadable', 'Claude profile marker is unreadable')
+  }
+  const d = p.target.runtime === 'wsl' ? p.target.distro : undefined
+  const want = comparableOwnershipRecord(p.version, p.accountId, p.target.runtime, d)
+  if (comparableOwnershipRecord(v.version, v.accountId, v.runtime, v.distro) !== want) {
+    throw new ClaudeProfileSurfaceError(
+      'invalid-profile',
+      'Claude profile belongs to another account or target'
+    )
+  }
+  const cv = Object.hasOwn(v, 'cleanupVersion') ? v.cleanupVersion : undefined
+  if (cv !== undefined && (typeof cv !== 'number' || !Number.isSafeInteger(cv) || cv < 1)) {
+    throw new ClaudeProfileSurfaceError('invalid-profile', 'Claude profile cleanup version invalid')
+  }
+  return { cleanupVersion: cv ?? null }
+}
+
+function readOwnershipMarker(file: string, profile: ClaudeProfileDescriptor) {
   try {
     if (!lstatSync(file).isFile()) {
       throw new ClaudeProfileSurfaceError('invalid-profile', 'Claude profile marker is not a file')
@@ -108,8 +136,7 @@ function readOwnershipMarker(file: string): string | null {
   if (marker.kind !== 'present') {
     throw new ClaudeProfileSurfaceError('unreadable', 'Claude profile marker is unreadable')
   }
-  const { version, accountId, runtime, distro } = marker.value
-  return comparableOwnershipRecord(version, accountId, runtime, distro)
+  return validateProfileMarkerObject(marker.value, profile)
 }
 
 // Setup writes this marker only after completing successfully.
@@ -124,7 +151,7 @@ export function prepareClaudeProfileDirectory(
   profile: ClaudeProfileDescriptor,
   userHome: string,
   userConfigDir?: string
-): () => void {
+): PreparedClaudeProfile {
   let expected: ClaudeProfileDescriptor
   try {
     expected = describeClaudeProfile(dataRoot, profile.accountId, profile.target)
@@ -141,18 +168,7 @@ export function prepareClaudeProfileDirectory(
   assertOutsideDefaultClaudeHomes(profile.home, userHome, userConfigDir)
   const markerPath = claudeProfileMarkerPath(profile)
   const distro = profile.target.runtime === 'wsl' ? profile.target.distro : undefined
-  const record = ownershipRecord(profile.version, profile.accountId, profile.target.runtime, distro)
-  const marker = readOwnershipMarker(markerPath)
-  if (
-    marker !== null &&
-    marker !==
-      comparableOwnershipRecord(profile.version, profile.accountId, profile.target.runtime, distro)
-  ) {
-    throw new ClaudeProfileSurfaceError(
-      'invalid-profile',
-      'Claude profile belongs to another account or target'
-    )
-  }
+  const marker = readOwnershipMarker(markerPath, profile)
   let missingHome = false
   try {
     if (!lstatSync(profile.home).isDirectory()) {
@@ -171,9 +187,23 @@ export function prepareClaudeProfileDirectory(
     unlinkSync(markerPath)
   }
   mkdirSync(profile.home, { recursive: true, mode: 0o700 })
-  return () => {
-    if (marker === null || missingHome) {
-      writeFileAtomically(markerPath, `${record}\n`, { mode: 0o600 })
+  const firstSetup = marker === null || missingHome
+  const cleanupVersion = firstSetup ? null : marker.cleanupVersion
+  return {
+    firstSetup,
+    cleanupVersion,
+    markSetUp: (target?: number) => {
+      const next = target ?? (firstSetup ? CLAUDE_PROFILE_CLEANUP_VERSION : undefined)
+      if (firstSetup || (next !== undefined && (cleanupVersion ?? 0) < next)) {
+        const rec = ownershipRecord(
+          profile.version,
+          profile.accountId,
+          profile.target.runtime,
+          distro,
+          next
+        )
+        writeFileAtomically(markerPath, `${rec}\n`, { mode: 0o600 })
+      }
     }
   }
 }

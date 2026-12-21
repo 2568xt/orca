@@ -58,14 +58,14 @@ describe('Claude profile namespace', () => {
         runtime: 'wsl',
         distro: 'Ubuntu'
       })
-      prepareClaudeProfileDirectory(dir, profile, userHome)()
+      prepareClaudeProfileDirectory(dir, profile, userHome).markSetUp()
       const marker = join(dir, 'claude-profiles/a/profile.json')
       const original = readFileSync(marker, 'utf8')
       prepareClaudeProfileDirectory(
         dir,
         { ...profile, target: { ...profile.target, runtime: 'wsl', distro: 'ubuntu' } },
         userHome
-      )()
+      ).markSetUp()
       expect(readFileSync(marker, 'utf8')).toBe(original)
       for (const distro of ['Debian', 'Ubuntu-24.04']) {
         expect(() =>
@@ -115,7 +115,7 @@ describe('Claude profile namespace', () => {
     const dir = root()
     const userHome = root()
     const profile = describeClaudeProfile(dir, 'a', local)
-    prepareClaudeProfileDirectory(dir, profile, userHome)()
+    prepareClaudeProfileDirectory(dir, profile, userHome).markSetUp()
     const marker = join(dir, 'claude-profiles/a/profile.json')
     const original = readFileSync(marker, 'utf8')
     rmSync(profile.home, { recursive: true })
